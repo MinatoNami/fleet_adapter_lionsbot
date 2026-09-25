@@ -2,10 +2,39 @@
 
 ## Unreleased
 
+### Features
+
+- Ride lifts between floors: a robot standing in a cabin that has arrived on
+  another floor is switched to that floor's map, hot-localized, and reported
+  on the new level so RMF can continue the task. Configure with
+  `rmf_config.robot_maps` and, if lift floor names differ from RMF levels,
+  `rmf_fleet.lift_floor_levels` (`871815d`).
+- Sweep the heading when hot-localize after a lift ride scores below
+  `min_confidence`, and apply the best-scoring heading. Tunable under
+  `robot_config.localization` (`47f6b16`).
+- Pass `max_merge_lane_distance` and `max_merge_waypoint_distance` from the
+  fleet config through to RMF (`1e73c78`).
+- Add the two-floor `office_new` site (L8 and L9 joined by `lift_1`) with an
+  R3 fleet config (`7a79188`).
+
 ### Bug Fixes
 
+- Follow the map the robot is actually on. A robot relocalised by hand on
+  another floor is moved to the matching RMF level within seconds, and its
+  current command is abandoned so RMF replans. At startup, a localised robot
+  keeps its map instead of being switched to the configured start map
+  (`f8417e1`).
+- Give RMF a ROS-safe robot name, so LionsBot IDs containing hyphens no
+  longer crash the adapter with `InvalidTopicNameError` (`a036bd3`).
 - Detect silent robot telemetry WebSocket failures and reconnect both sockets
   so robot status and pose subscriptions are restored automatically.
+
+### Documentation
+
+- Step-by-step Docker quick start using the local Open-RMF stack, everyday
+  operation, multi-level sites and lifts, and new troubleshooting entries
+  (`5a1ca7f`).
+- Multi-level and lift keys in the config template (`5aad0b7`).
 
 
 ## v1.1.1 (2025-03-28)
