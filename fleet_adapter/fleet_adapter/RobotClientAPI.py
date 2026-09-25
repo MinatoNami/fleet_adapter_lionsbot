@@ -33,6 +33,7 @@ from .enums.enums import CommandResult
 from .enums.enums import RobotRuntimeStatusText
 from .enums.enums import OperationEndStatus
 from .enums.enums import OperationStatus
+from .enums.enums import LocalizeResult
 
 from .models.NavigateContent import NavigateContent
 from .models.CleanProcessContent import CleanProcessContent
@@ -1446,7 +1447,28 @@ class RobotAPI:
 
         return OperationStatus(CommandResult.RUNNING, eta_seconds)
 
+    # Confidence the robot must report before a hot-localize counts. The
+    # observed spread is wide -- a correct heading scores 75-90% and a wrong
+    # one 0-15% -- so this sits well clear of both.
+    LOCALIZE_MIN_CONFIDENCE = 25
+
     def localize(self, dock_home_position: LionsbotCoord, robot_encoding_id: str) -> bool:
+        return self.localize_with_result(
+            dock_home_position, robot_encoding_id).accepted(
+                RobotAPI.LOCALIZE_MIN_CONFIDENCE)
+
+    def localize_with_result(self, dock_home_position: LionsbotCoord,
+                             robot_encoding_id: str,
+                             accuracy: int | None = None) -> LocalizeResult:
+        """hot-localize, keeping everything the robot said about it.
+
+        `localize` throws the detail away and answers a bare bool, which makes
+        a failure unreadable in the logs: a 200 carrying `percentage: 12` and
+        a 400 carrying `RobotStateNotRight` both arrive as False. They call for
+        opposite responses -- the first is worth retrying at another heading,
+        the second will refuse every heading identically -- so anything that
+        wants to react to a failure needs this instead.
+        """
         self.refresh_expired_token()
 
         robot_uuid = self._robot_uuid(robot_encoding_id)
@@ -1454,30 +1476,66 @@ class RobotAPI:
         headers = self._bearer_headers()
 
         heading = dock_home_position.orientation_radians
+        if heading is None:
+            logger.info(
+                'hot-localize %s skipped: pose carries no heading',
+                robot_encoding_id)
+            return LocalizeResult(error_code='NoHeading')
 
+        # The API documents heading in radians, which is what LionsbotCoord
+        # carries throughout the adapter. Only the robotpose websocket feed is
+        # degrees, and it is converted where it is read.
         payload = {
             'x': RobotAPI._coordinate_as_int(dock_home_position.x),
             'y': RobotAPI._coordinate_as_int(dock_home_position.y),
             'heading': heading,
         }
+        # Optional per the API, and every marker carries one. The adapter has
+        # never sent it; pass it through when a caller has a value.
+        if accuracy is not None:
+            payload['accuracy'] = int(accuracy)
 
         try:
             r = self._put(path=path, headers=headers, json=payload)
-            r.raise_for_status()
-            data = r.json()
 
-            if data['success'] and data['percentage'] > 25:
-                return True
+            if r.status_code == 200:
+                data = r.json()
+                result = LocalizeResult(
+                    success=bool(data.get('success')),
+                    percentage=data.get('percentage'))
+                logger.info(
+                    'hot-localize %s at (%s, %s, %.4f rad): %s',
+                    robot_encoding_id, payload['x'], payload['y'],
+                    heading, result.describe())
+                return result
+
+            # requests' HTTPError string carries the status and URL but not
+            # the body, and the body is where errorCode lives -- so read it
+            # here rather than letting raise_for_status lose it.
+            error = {}
+            try:
+                error = r.json()
+            except ValueError:
+                pass
+            result = LocalizeResult(
+                error_code=error.get('errorCode') or f'HTTP {r.status_code}',
+                detail=error.get('errorMessage'))
+            logger.info('hot-localize %s rejected: %s', robot_encoding_id,
+                        result.describe())
+            return result
         except requests.exceptions.Timeout as timeout_error:
             logger.info(
                 'HTTP PUT %s timed out after %ss: %s',
                 path, RobotAPI.REQUEST_TIMEOUT_SECONDS, timeout_error)
+            return LocalizeResult(error_code='Timeout',
+                                  detail=str(timeout_error))
         except requests.exceptions.ConnectionError as connection_error:
             logger.info(f'Connection error: {connection_error}')
+            return LocalizeResult(error_code='ConnectionError',
+                                  detail=str(connection_error))
         except requests.exceptions.HTTPError as http_err:
             logger.info(f'HTTP error: {http_err}')
-
-        return False
+            return LocalizeResult(error_code='HTTPError', detail=str(http_err))
 
     def change_map(self, robot_encoding_id: str, map_name: str, map_level=None):
         self.refresh_expired_token()

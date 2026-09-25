@@ -137,6 +137,47 @@ class OperationStatus:
     eta_seconds: float | None = None
 
 @dataclass
+class LocalizeResult:
+    """Outcome of one hot-localize call.
+
+    The API answers 200 with {"success": bool, "percentage": int}, where
+    percentage is the robot's confidence in the scan match, or 4xx/5xx with an
+    errorCode naming what it objected to. Carrying all three lets a caller
+    tell "the robot refused the command" apart from "the robot tried and
+    matched badly" -- only the second is worth retrying at another heading.
+    """
+
+    success: bool = False
+    percentage: float | None = None
+    error_code: str | None = None
+    detail: str | None = None
+
+    # Documented error codes for a robot that will not take the command at
+    # all: wrong state (docked, busy, critical), wrong kind of robot, or no
+    # such robot. Every heading gets the same answer, so a sweep must give up
+    # on these rather than work through the account's rate limit proving it.
+    STATE_ERRORS = (
+        'RobotStateNotRight',
+        'UnsupportedCommand',
+        'MissingRobotById',
+        'RobotThingNotFoundById',
+    )
+
+    @property
+    def rejected_by_robot(self) -> bool:
+        return self.error_code in LocalizeResult.STATE_ERRORS
+
+    def accepted(self, min_confidence: float) -> bool:
+        return self.success and (self.percentage or 0) > min_confidence
+
+    def describe(self) -> str:
+        if self.error_code is None:
+            return f'success={self.success} {self.percentage}%'
+        if self.detail:
+            return f'{self.error_code}: {self.detail}'
+        return self.error_code
+
+@dataclass
 class CommandTimeouts:
     prepare_seconds: float
     p2p_seconds: float

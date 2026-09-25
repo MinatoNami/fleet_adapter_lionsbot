@@ -85,6 +85,30 @@ robots:
         timeout_grace_sec: 60
         max_timeout_sec: 120
         xy_goal_tolerance: 20
+      # Hot-localize after a lift ride switches the robot's map.
+      #
+      # The heading used there is derived, not measured: the robot's live pose
+      # on the old level is pushed through two map transforms to reach the new
+      # one, so any rotation the two levels disagree about lands entirely in
+      # the heading. hot-localize answers with a confidence percentage, so
+      # when the derived heading scores too low the adapter walks the heading
+      # around the circle and keeps the best-scoring one rather than leaving
+      # the robot stuck in the cabin.
+      localization:
+        # Headings to try, evenly spaced around the full circle starting from
+        # the derived one. 8 gives 45-degree steps. Set to 0 to disable the
+        # sweep and keep a single attempt per pass.
+        sweep_steps: 8
+        # Plain attempts before sweeping. A hot-localize straight after a map
+        # change can fail simply because the robot has not settled yet, and
+        # that clears on a retry -- so do not spend a sweep on the first one.
+        sweep_after_attempts: 2
+        # Seconds between calls during a sweep. The account allows 100
+        # requests per minute across everything.
+        sweep_delay_sec: 1.0
+        # Confidence the robot must report for the pose to count. A correct
+        # heading has been measured at 75-90% and a wrong one at 0-15%.
+        min_confidence: 25
 
     rmf_config:
       # This must name a charger waypoint in the selected RMF navigation graph.

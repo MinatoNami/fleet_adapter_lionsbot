@@ -14,9 +14,11 @@ from .enums.enums import CommandKind
 from .enums.enums import CommandState
 from .enums.enums import OperationStatus
 from .enums.enums import RobotRuntimeStatusText
+from .enums.enums import LocalizeResult
 from .CommandHandle import CommandHandle
 from .models.DockProcessContent import DockProcessContent
 from .RobotClientAPI import RobotAPI
+from .utils.Coordinate import LionsbotCoord
 from .utils.Coordinate import RmfCoord
 from .utils.MapTransform import MapTransform
 
@@ -80,6 +82,22 @@ class LionsbotRobot:
         self.max_timeout_sec = float(navigation_config.get(
             'max_timeout_sec', 300))
         self.docked_not_charging_grace_sec = 5
+        localization_config = (
+            self.config.get('robot_config', {}).get('localization')
+            or self.config.get('localization', {})
+        )
+        # Heading sweep for the hot-localize that follows a lift ride. Set
+        # sweep_steps to 0 to disable it and keep the old single-attempt
+        # behaviour.
+        self.localize_sweep_steps = int(
+            localization_config.get('sweep_steps', 8))
+        self.localize_sweep_after_attempts = int(
+            localization_config.get('sweep_after_attempts', 2))
+        self.localize_sweep_delay_sec = float(
+            localization_config.get('sweep_delay_sec', 1.0))
+        self.localize_min_confidence = float(
+            localization_config.get('min_confidence',
+                                    RobotAPI.LOCALIZE_MIN_CONFIDENCE))
         # float(navigation_config.get(
         #     'timeout_grace_sec', 60))
         self._docked_not_charging_since = None
@@ -604,6 +622,12 @@ class LionsbotRobot:
             return False
 
         last_status_wait_log = 0.0
+        # The sweep is a last resort, not the first move: a hot-localize right
+        # after a map change can fail simply because the robot has not settled
+        # on the new map yet, and that clears on a plain retry. Sweep once,
+        # after `sweep_after_attempts` plain attempts have failed.
+        localize_attempts = 0
+        swept = False
         while self._execution_is_active(execution):
             robot_status = self.api.get_robot_status(
                 robot_encoding_id=self.name)
@@ -638,14 +662,145 @@ class LionsbotRobot:
             if not self._ensure_undocked(execution):
                 return False
 
-            if self.api.localize(next_pose_robot, robot_encoding_id=self.name):
+            localize_attempts += 1
+            allow_sweep = (
+                not swept
+                and self.localize_sweep_steps >= 2
+                and localize_attempts >= self.localize_sweep_after_attempts)
+            if self._localize_on_map(next_pose_robot, execution, allow_sweep):
                 self.map_name = target_map
                 return True
+            if allow_sweep:
+                swept = True
 
             if not self._sleep(0.5, execution):
                 return False
 
         return False
+
+    def _localize_on_map(self, pose: LionsbotCoord, execution,
+                         allow_sweep: bool) -> bool:
+        """hot-localize at `pose`, sweeping heading if the robot scores it
+        too low to accept.
+
+        WHY A SWEEP
+
+        hot-localize answers with a confidence percentage, which makes heading
+        a measurable parameter rather than a guess: hold x/y and walk the
+        heading around the circle, and the robot scores each one. Measured on
+        this site at a lift landing, a correct heading scores ~79% and every
+        wrong one 0-14%, so the peak is unambiguous.
+
+        That matters here because the heading this is called with is derived,
+        never measured. `_prepare_map` takes the robot's live pose on the old
+        level and pushes it through two map transforms to reach the new one,
+        so any rotation the two levels disagree about lands entirely in the
+        heading -- and a 180-degree disagreement has already been measured on
+        this site between a marker's recorded angle and the heading
+        hot-localize actually accepts at that same point. At a wrong heading
+        the robot scores 0%, the ride fails, and the robot is left sitting in
+        the cabin while RMF replans into it forever.
+        """
+        result = self.api.localize_with_result(pose, self.name)
+        if result.accepted(self.localize_min_confidence):
+            return True
+
+        if result.rejected_by_robot:
+            # Not a heading problem: the robot will refuse every heading the
+            # same way until whatever it is objecting to clears.
+            self.node.get_logger().error(
+                f'Robot [{self.name}] refused hot-localize '
+                f'({result.describe()}). No heading will be accepted until '
+                'that clears -- check that it is undocked, idle and not in a '
+                'critical state.')
+            return False
+
+        if not allow_sweep or self.localize_sweep_steps < 2:
+            return False
+
+        return self._sweep_localize_heading(pose, result, execution)
+
+    def _sweep_localize_heading(self, pose: LionsbotCoord,
+                                first: LocalizeResult, execution) -> bool:
+        """Walk the heading around the circle and keep the best-scoring one.
+
+        Applies the BEST heading rather than the first that clears the
+        threshold. A mediocre match that just scrapes past leaves the robot
+        confidently wrong, and a robot that is sure it is facing the wrong way
+        drives somewhere nobody expects -- worth one extra API call to avoid.
+        """
+        steps = self.localize_sweep_steps
+        base = pose.orientation_radians
+        self.node.get_logger().warn(
+            f'Robot [{self.name}] scored {first.percentage}% at the heading '
+            f'the map transform predicted ({base:.4f} rad), below the '
+            f'{self.localize_min_confidence:g}% needed. Sweeping {steps} '
+            'heading(s) around the circle.')
+
+        best_heading = base
+        best_score = first.percentage or 0.0
+        last_heading = base
+
+        for step in range(1, steps):
+            # Paced so a sweep cannot eat the account's 100 requests/minute,
+            # and cancellable: a lift ride that is abandoned mid-sweep should
+            # stop here rather than finish the circle.
+            if not self._sleep(self.localize_sweep_delay_sec, execution):
+                return False
+
+            heading = MapTransform.wrap_orientation(
+                base + 2.0 * math.pi * step / steps)
+            result = self.api.localize_with_result(
+                LionsbotCoord(x=pose.x, y=pose.y,
+                              orientation_radians=heading),
+                self.name)
+            last_heading = heading
+
+            if result.rejected_by_robot:
+                self.node.get_logger().error(
+                    f'Robot [{self.name}] refused hot-localize mid-sweep '
+                    f'({result.describe()}); abandoning the sweep.')
+                return False
+
+            score = result.percentage or 0.0
+            if result.success and score > best_score:
+                best_heading = heading
+                best_score = score
+
+        if best_score <= self.localize_min_confidence:
+            self.node.get_logger().error(
+                f'Robot [{self.name}] could not localize at any of {steps} '
+                f'headings; the best scored {best_score}%. hot-localize '
+                'confirms a pose rather than setting one, so this usually '
+                'means the robot is not physically where '
+                f'({pose.x:.0f}, {pose.y:.0f}) says it is.')
+            return False
+
+        if best_heading != last_heading:
+            # The robot believes whatever the last accepted call said, so the
+            # winner has to be re-applied before leaving the sweep.
+            confirm = self.api.localize_with_result(
+                LionsbotCoord(x=pose.x, y=pose.y,
+                              orientation_radians=best_heading),
+                self.name)
+            if not confirm.accepted(self.localize_min_confidence):
+                self.node.get_logger().error(
+                    f'Robot [{self.name}] scored {best_score}% at '
+                    f'{best_heading:.4f} rad during the sweep but rejected it '
+                    f'on re-apply ({confirm.describe()}).')
+                return False
+            best_score = confirm.percentage or best_score
+
+        offset = math.degrees(
+            MapTransform.wrap_orientation(best_heading - base))
+        self.node.get_logger().warn(
+            f'Robot [{self.name}] localized at {best_heading:.6f} rad '
+            f'({math.degrees(best_heading):.1f} deg) with {best_score}% '
+            f'confidence -- {offset:+.1f} deg from the heading the map '
+            'transform predicted. A consistent offset across rides means the '
+            "levels' map_transform rotation_degrees disagree with the "
+            'robot, and fixing that there removes the need for this sweep.')
+        return True
 
     def _ensure_undocked(self, execution=None) -> bool:
         robot_status = self.api.get_robot_status(robot_encoding_id=self.name)
