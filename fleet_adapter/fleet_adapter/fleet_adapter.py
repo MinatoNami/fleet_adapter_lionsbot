@@ -169,6 +169,17 @@ def make_fleet_configuration(
         'fleet_manager': fleet_manager_yaml,
     }
 
+    # EasyFullControl is configured from a yaml this function BUILDS, not from
+    # the LionsBot config directly, so anything not copied across above is
+    # silently dropped. These two decide how far off the navigation graph a
+    # robot may be and still be placed on it; RMF defaults to 0.3 m from a lane
+    # and 1 mm from a waypoint, and a robot outside that is refused with
+    # "Unable to compute a location on the navigation graph ... This robot will
+    # not be added to the fleet". Pass them through when the site sets them.
+    for key in ('max_merge_lane_distance', 'max_merge_waypoint_distance'):
+        if key in fleet_config:
+            easy_yaml['rmf_fleet'][key] = fleet_config[key]
+
     temp_path = None
     try:
         if debug_config_path is not None:
