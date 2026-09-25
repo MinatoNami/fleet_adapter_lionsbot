@@ -6,7 +6,8 @@
 
 # A transform is required for every RMF level on which this fleet operates.
 # Use the values produced by the map-alignment workflow; do not reuse these
-# placeholders for a real site.
+# placeholders for a real site. A multi-level site needs one entry per level,
+# each holding that level's own robot-map alignment.
 map_transform:
   <rmf_level>:
     # Alignment of the RMF floorplan image in Lionsbot-map pixels. Keep these
@@ -65,6 +66,21 @@ rmf_fleet:
     finishing_request: charge
   publish_fleet_state: true
 
+  # Optional. How far off the navigation graph a robot may be and still be
+  # placed on it, in metres. RMF's defaults (0.3 from a lane, 0.001 from a
+  # waypoint) refuse a robot parked slightly off the graph with "Unable to
+  # compute a location on the navigation graph". Raise them if that happens.
+  # max_merge_lane_distance: 1.0
+  # max_merge_waypoint_distance: 0.3
+
+  # Optional, multi-level sites only. Maps each lift's floor names (as the
+  # lift adapter reports them on lift_states) to RMF level names. A floor with
+  # no entry is taken to be the RMF level of the same name, so this is only
+  # needed when the two differ.
+  # lift_floor_levels:
+  #   <lift_name>:
+  #     <lift_floor_name>: <rmf_level>
+
   # Credentials are read from fleet_adapter/.env. Select the Lionsbot endpoint
   # used by this deployment (for example, api.lionsbot.io).
   fleet_manager:
@@ -117,10 +133,22 @@ robots:
         map_check_interval_sec: 30
 
     rmf_config:
+      # Multi-level sites only: the Lionsbot map behind each RMF level. The
+      # adapter switches the robot to the matching map after a lift ride, and
+      # uses this table to tell which RMF level the robot is on when it was
+      # relocalised by hand. Every level listed needs a map_transform entry.
+      # robot_maps:
+      #   <rmf_level>:
+      #     name: <lionsbot_map_name>
+      #     level: <lionsbot_map_level>
       # This must name a charger waypoint in the selected RMF navigation graph.
       charger:
         waypoint: <charger_waypoint>
       robot_state_update_frequency: 10
+      # Fallback start position. A robot that is already localized on a map
+      # listed in robot_maps (or on robot_map_name below) keeps that map and
+      # starts on the matching level; `start` is only used to switch and
+      # hot-localize an unlocalized robot.
       start:
         # Initial Lionsbot-map pose, used if the robot needs localization.
         localization_starting_point:
