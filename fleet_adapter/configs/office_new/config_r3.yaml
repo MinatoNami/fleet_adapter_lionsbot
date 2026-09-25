@@ -67,12 +67,13 @@ robots:
       charger:
         waypoint: docking_L8
       start:
-        # Where the robot is PHYSICALLY standing when the adapter starts. The
-        # adapter switches the robot to this map and hot-localizes it here --
-        # it never checks where the robot actually is, so a wrong value here
-        # cannot be recovered from: the startup path retries this exact pose
-        # forever and has no heading sweep (that only exists on the lift path
-        # in _prepare_map).
+        # Fallback for where the robot is PHYSICALLY standing when the adapter
+        # starts. If the robot is already localized on a map listed in
+        # robot_maps, the adapter keeps that map and level and ignores this.
+        # Only an unlocalized robot (or one on an unlisted map) is switched to
+        # this map and hot-localized here -- and that path retries this exact
+        # pose forever with no heading sweep (that only exists on the lift
+        # path in _prepare_map), so a wrong value there is not recovered from.
         rmf_level: L8
         robot_map_name: office_new
         localization_starting_point:
@@ -125,3 +126,9 @@ robots:
         # Confidence the robot must report for the pose to count. Measured on
         # this site: a correct heading scores 67-85%, a wrong one 0-14%.
         min_confidence: 25
+        # Seconds between checks that the robot is still on the map the
+        # adapter thinks it is (it is also checked after every relocalisation).
+        # A robot relocalised by hand onto another floor is moved to that RMF
+        # level and its current command abandoned so RMF replans. One GET per
+        # check; 0 checks only after relocalisation.
+        map_check_interval_sec: 30

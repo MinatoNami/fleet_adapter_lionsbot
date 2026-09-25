@@ -109,6 +109,12 @@ robots:
         # Confidence the robot must report for the pose to count. A correct
         # heading has been measured at 75-90% and a wrong one at 0-15%.
         min_confidence: 25
+        # Seconds between checks that the robot is still on the map the
+        # adapter thinks it is (it is also checked after every relocalisation).
+        # A robot relocalised by hand onto another floor is moved to that RMF
+        # level and its current command abandoned so RMF replans. One GET per
+        # check; 0 checks only after relocalisation.
+        map_check_interval_sec: 30
 
     rmf_config:
       # This must name a charger waypoint in the selected RMF navigation graph.

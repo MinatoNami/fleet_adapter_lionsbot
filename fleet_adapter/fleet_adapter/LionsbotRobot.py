@@ -98,6 +98,20 @@ class LionsbotRobot:
         self.localize_min_confidence = float(
             localization_config.get('min_confidence',
                                     RobotAPI.LOCALIZE_MIN_CONFIDENCE))
+        # How often to confirm the robot is still on the map this adapter
+        # thinks it is, on top of the check after every relocalisation. Each
+        # check is one GET against the account's 100 requests/minute. Set to 0
+        # to check only after relocalisation.
+        self.map_check_interval_sec = float(
+            localization_config.get('map_check_interval_sec', 30.0))
+        # Held for the whole of a map switch this adapter makes, so the map
+        # watcher never "corrects" a level mid-switch to the map being left.
+        self._map_lock = threading.Lock()
+        self._map_check_pending = False
+        self._map_check_thread = None
+        self._last_map_check = time.monotonic()
+        self._last_localized = None
+        self._last_unmatched_map = None
         # float(navigation_config.get(
         #     'timeout_grace_sec', 60))
         self._docked_not_charging_since = None
@@ -137,6 +151,124 @@ class LionsbotRobot:
         if rmf_level in self.robot_map_levels:
             return self.robot_map_levels[rmf_level]
         return rmf_level
+
+    @staticmethod
+    def rmf_levels_for_robot_map(
+            rmf_levels,
+            robot_map_names: dict,
+            robot_map_levels: dict,
+            map_name: str,
+            map_level) -> list[str]:
+        '''Every RMF level whose robot map is (map_name, map_level).
+
+        More than one match is normal when several RMF levels share one SLAM
+        map; the caller decides what that means.
+        '''
+        wanted_level = RobotAPI._normalize_map_level(map_level)
+        return [
+            level for level in rmf_levels
+            if robot_map_names.get(level, level) == map_name
+            and RobotAPI._normalize_map_level(
+                robot_map_levels.get(level, level)) == wanted_level
+        ]
+
+    def _watch_robot_map(self):
+        '''Schedule a check of the robot's real map when it may have changed.
+
+        The adapter only ever changed its level after a lift ride, so a robot
+        relocalised onto another floor by hand stayed on the old level: RMF
+        planned from the wrong floor and every P2P landed on the wrong map.
+        '''
+        robot_status = self.api.get_robot_status(self.name)
+        localized = None
+        if isinstance(robot_status, dict):
+            localized = robot_status.get('localized')
+
+        now = time.monotonic()
+        if localized is True and self._last_localized is not True:
+            self._map_check_pending = True
+        if localized is not None:
+            self._last_localized = localized
+        if self.map_check_interval_sec > 0 and \
+                now - self._last_map_check >= self.map_check_interval_sec:
+            self._map_check_pending = True
+
+        # An unlocalized robot has no map worth adopting yet; the rising edge
+        # will bring us back here once it does.
+        if not self._map_check_pending or localized is not True:
+            return
+        if self._map_check_thread is not None and \
+                self._map_check_thread.is_alive():
+            return
+
+        self._map_check_pending = False
+        self._last_map_check = now
+        # Off the update thread: this is an HTTP round trip.
+        self._map_check_thread = threading.Thread(
+            target=self._reconcile_robot_map,
+            name=f'map-check-{self.name}',
+            daemon=True)
+        self._map_check_thread.start()
+
+    def _reconcile_robot_map(self):
+        '''Adopt the RMF level of the map the robot is actually on.'''
+        if not self._map_lock.acquire(blocking=False):
+            # A map switch is in flight and will set the level itself; look
+            # again once it is done.
+            self._map_check_pending = True
+            return
+
+        try:
+            robot_map = self.api.get_current_map(self.name)
+            if robot_map is None:
+                return
+
+            map_name = robot_map.get('name')
+            map_level = RobotAPI.map_level(robot_map)
+            levels = self.rmf_levels_for_robot_map(
+                self.transforms.keys(),
+                self.robot_map_names,
+                self.robot_map_levels,
+                map_name,
+                map_level)
+            if self.map_name in levels:
+                self._last_unmatched_map = None
+                return
+
+            if len(levels) != 1:
+                if self._last_unmatched_map != (map_name, map_level):
+                    self._last_unmatched_map = (map_name, map_level)
+                    self.node.get_logger().error(
+                        f'Robot [{self.name}] is on robot map [{map_name}] '
+                        f'level [{map_level}], but RMF has it on '
+                        f'[{self.map_name}]. That map matches RMF levels '
+                        f'{levels}, so the adapter cannot tell which level to '
+                        'move it to. Add it to robot_maps in the fleet config '
+                        '(with a map_transform), or relocalise the robot on '
+                        f'[{self._robot_map_name(self.map_name)}].')
+                return
+
+            previous_level = self.map_name
+            self.map_name = levels[0]
+            self.api.robot_current_map[self.name] = map_name
+            self._last_unmatched_map = None
+        finally:
+            self._map_lock.release()
+
+        message = (
+            f'Robot [{self.name}] is on robot map [{map_name}] level '
+            f'[{map_level}], not on RMF level [{previous_level}] as the adapter '
+            f'believed -- it was probably relocalised by hand. Moved it to RMF '
+            f'level [{levels[0]}].')
+        self.node.get_logger().warning(message)
+
+        # Whatever is running was planned from the wrong floor and is sending
+        # coordinates for the wrong map. Fail it so RMF replans from here.
+        execution = self.command_handle.active_execution()
+        if execution is not None:
+            self._fail_execution(
+                execution,
+                f'{message} Abandoning the current command so RMF can replan.')
 
     def make_callbacks(self):
         return rmf_easy.RobotCallbacks(
@@ -191,6 +323,7 @@ class LionsbotRobot:
             return
 
         self._monitor_docked_not_charging()
+        self._watch_robot_map()
 
         execution = self.command_handle.active_execution()
         activity_identifier = (
@@ -577,6 +710,10 @@ class LionsbotRobot:
         return True
 
     def _prepare_map(self, target_map: str, execution) -> bool:
+        with self._map_lock:
+            return self._prepare_map_locked(target_map, execution)
+
+    def _prepare_map_locked(self, target_map: str, execution) -> bool:
         if target_map == self.map_name:
             return True
 

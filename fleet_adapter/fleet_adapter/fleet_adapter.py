@@ -273,40 +273,6 @@ def start_add_fleet_robots_thread(
             start_config.get('robot_level'))
         if robot_map_level is None:
             robot_map_level = rmf_level
-        transform = transforms.get(rmf_level)
-        if transform is None:
-            node.get_logger().error(f'Missing map transform for [{rmf_level}]')
-            return None
-
-        robot_position_rmf = transform.robot_to_rmf_meters(robot_position)
-        if robot_position_rmf.orientation_radians is None:
-            node.get_logger().debug(
-                f'Robot [{robot_name}] position has no orientation; retrying')
-            return None
-
-        # Do not perform map changes or create a CommandHandle worker until
-        # the robot has supplied its first touchscreen status. This function is
-        # retried every 0.2 seconds while a robot is unavailable.
-        robot_status = api.get_robot_status(robot_encoding_id=robot_name)
-        if robot_status is None:
-            now = time.monotonic()
-            if now - last_status_wait_log.get(robot_name, 0.0) >= 10.0:
-                node.get_logger().info(
-                    f'Waiting for first status from robot [{robot_name}] '
-                    'before localization check')
-                last_status_wait_log[robot_name] = now
-            return None
-
-        api.robot_current_map[robot_name] = robot_map_name
-
-        node.get_logger().info(f'Changing to start map of robot: {robot_name}')
-        if not api.change_map(
-                robot_encoding_id=robot_name,
-                map_name=robot_map_name,
-                map_level=robot_map_level):
-            node.get_logger().info(
-                f'Changing map [{robot_map_name}] failed for robot [{robot_name}]')
-            return None
 
         robot_map_names = dict(rmf_config.get('robot_map_names', {}))
         robot_map_levels = dict(rmf_config.get('robot_map_levels', {}))
@@ -321,6 +287,90 @@ def start_add_fleet_robots_thread(
 
         robot_map_names.setdefault(rmf_level, robot_map_name)
         robot_map_levels.setdefault(rmf_level, robot_map_level)
+
+        # Do not perform map changes or create a CommandHandle worker until
+        # the robot has supplied its first touchscreen status. This function is
+        # retried every 0.2 seconds while a robot is unavailable.
+        robot_status = api.get_robot_status(robot_encoding_id=robot_name)
+        if robot_status is None:
+            now = time.monotonic()
+            if now - last_status_wait_log.get(robot_name, 0.0) >= 10.0:
+                node.get_logger().info(
+                    f'Waiting for first status from robot [{robot_name}] '
+                    'before localization check')
+                last_status_wait_log[robot_name] = now
+            return None
+
+        # `start` says where the robot is expected to be, but a robot that is
+        # already localized knows where it is. Forcing the start map onto it
+        # would put a robot someone relocalised on another floor onto the
+        # wrong map, and nothing recovers from that. So trust the robot when it
+        # is localized on a map this config knows, and only fall back to
+        # `start` when it is not.
+        already_on_map = False
+        if robot_status.get('localized') is True:
+            current_map = api.get_current_map(robot_name)
+            if current_map is None:
+                node.get_logger().info(
+                    f'Unable to read the current map of robot [{robot_name}]; '
+                    'retrying')
+                return None
+
+            current_map_name = current_map.get('name')
+            current_map_level = RobotAPI.map_level(current_map)
+            levels = LionsbotRobot.rmf_levels_for_robot_map(
+                transforms.keys(),
+                robot_map_names,
+                robot_map_levels,
+                current_map_name,
+                current_map_level)
+            if rmf_level in levels:
+                already_on_map = True
+            elif len(levels) == 1:
+                node.get_logger().warning(
+                    f'Robot [{robot_name}] is localized on robot map '
+                    f'[{current_map_name}] level [{current_map_level}], not '
+                    f'on its configured start level [{rmf_level}]; starting it '
+                    f'on RMF level [{levels[0]}] instead')
+                rmf_level = levels[0]
+                robot_map_name = current_map_name
+                robot_map_level = robot_map_levels.get(rmf_level, rmf_level)
+                already_on_map = True
+            else:
+                node.get_logger().warning(
+                    f'Robot [{robot_name}] is localized on robot map '
+                    f'[{current_map_name}] level [{current_map_level}], which '
+                    f'matches RMF levels {levels}; falling back to the '
+                    f'configured start level [{rmf_level}]')
+
+        transform = transforms.get(rmf_level)
+        if transform is None:
+            node.get_logger().error(f'Missing map transform for [{rmf_level}]')
+            return None
+
+        robot_position_rmf = transform.robot_to_rmf_meters(robot_position)
+        if robot_position_rmf.orientation_radians is None:
+            node.get_logger().debug(
+                f'Robot [{robot_name}] position has no orientation; retrying')
+            return None
+
+        api.robot_current_map[robot_name] = robot_map_name
+
+        if already_on_map:
+            node.get_logger().info(
+                f'Robot [{robot_name}] is already localized on '
+                f'[{robot_map_name}]; keeping that map')
+        else:
+            node.get_logger().info(
+                f'Changing to start map of robot: {robot_name}')
+            if not api.change_map(
+                    robot_encoding_id=robot_name,
+                    map_name=robot_map_name,
+                    map_level=robot_map_level):
+                node.get_logger().info(
+                    f'Changing map [{robot_map_name}] failed for robot '
+                    f'[{robot_name}]')
+                return None
 
         configuration = fleet_config.get_known_robot_configuration(
             rmf_robot_name(robot_name, robot_config))

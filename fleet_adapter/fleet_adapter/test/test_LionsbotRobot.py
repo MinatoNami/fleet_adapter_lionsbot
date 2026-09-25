@@ -180,3 +180,140 @@ def test_docked_not_charging_sends_one_alert_per_incident():
         robot._monitor_docked_not_charging()
 
     assert not robot._docked_not_charging_alert_sent
+
+
+def make_map_robot(map_name='L8'):
+    robot = make_robot(FakeTransform())
+    robot.map_name = map_name
+    robot.robot_map_names = {'L8': 'office_new', 'L9': 'office_L9'}
+    robot.robot_map_levels = {'L8': 'L8', 'L9': 'L9'}
+    robot.transforms = {'L8': FakeTransform(), 'L9': FakeTransform()}
+    robot.api.robot_current_map = {}
+    robot.map_check_interval_sec = 30.0
+    robot._map_lock = threading.Lock()
+    robot._map_check_pending = False
+    robot._map_check_thread = None
+    robot._last_map_check = 0.0
+    robot._last_localized = None
+    robot._last_unmatched_map = None
+    return robot
+
+
+class InlineThread:
+    '''Runs the map check synchronously so tests can assert on it.'''
+
+    def __init__(self, target, name=None, daemon=None):
+        self.target = target
+
+    def start(self):
+        self.target()
+
+    def is_alive(self):
+        return False
+
+
+def test_rmf_levels_for_robot_map_matches_name_and_level():
+    names = {'L8': 'office_new', 'L9': 'office_L9', 'L8M': 'office_new'}
+    levels = {'L8': 'L8', 'L9': 'L9', 'L8M': 'L8'}
+
+    assert LionsbotRobot.rmf_levels_for_robot_map(
+        ['L8', 'L9', 'L8M'], names, levels, 'office_L9', ' L9 ') == ['L9']
+    assert LionsbotRobot.rmf_levels_for_robot_map(
+        ['L8', 'L9', 'L8M'], names, levels, 'office_new', 'L8') == \
+        ['L8', 'L8M']
+    assert LionsbotRobot.rmf_levels_for_robot_map(
+        ['L8', 'L9'], names, levels, 'GL', 'L4') == []
+
+
+def test_reconcile_adopts_level_of_robot_map_and_fails_active_command():
+    robot = make_map_robot('L8')
+    execution = MagicMock()
+    robot.command_handle.active_execution.return_value = execution
+    robot.api.get_current_map.return_value = {
+        'id': 'abc', 'name': 'office_L9', 'level': 'L9'}
+
+    robot._reconcile_robot_map()
+
+    assert robot.map_name == 'L9'
+    assert robot.api.robot_current_map['test_robot'] == 'office_L9'
+    robot._fail_execution.assert_called_once()
+    assert robot._fail_execution.call_args.args[0] is execution
+    assert not robot._map_lock.locked()
+
+
+def test_reconcile_leaves_matching_level_alone():
+    robot = make_map_robot('L8')
+    robot.api.get_current_map.return_value = {
+        'id': 'def', 'name': 'office_new', 'level': 'L8'}
+
+    robot._reconcile_robot_map()
+
+    assert robot.map_name == 'L8'
+    robot._fail_execution.assert_not_called()
+
+
+def test_reconcile_does_not_guess_between_levels_sharing_a_map():
+    robot = make_map_robot('L9')
+    robot.robot_map_names['L8M'] = 'office_new'
+    robot.robot_map_levels['L8M'] = 'L8'
+    robot.transforms['L8M'] = FakeTransform()
+    robot.api.get_current_map.return_value = {
+        'id': 'def', 'name': 'office_new', 'level': 'L8'}
+
+    robot._reconcile_robot_map()
+    robot._reconcile_robot_map()
+
+    assert robot.map_name == 'L9'
+    robot._fail_execution.assert_not_called()
+    # Logged once per unmatched map, not once per check.
+    assert robot.node.get_logger().error.call_count == 1
+
+
+def test_reconcile_defers_to_a_map_switch_in_progress():
+    robot = make_map_robot('L8')
+    robot.api.get_current_map.return_value = {
+        'id': 'abc', 'name': 'office_L9', 'level': 'L9'}
+
+    with robot._map_lock:
+        robot._reconcile_robot_map()
+
+    assert robot.map_name == 'L8'
+    assert robot._map_check_pending is True
+    robot.api.get_current_map.assert_not_called()
+
+
+def test_watch_checks_map_when_robot_becomes_localized():
+    robot = make_map_robot('L8')
+    robot._last_map_check = float('inf')  # keep the periodic check quiet
+    robot.api.get_current_map.return_value = {
+        'id': 'abc', 'name': 'office_L9', 'level': 'L9'}
+    robot.command_handle.active_execution.return_value = None
+
+    with patch('fleet_adapter.fleet_adapter.LionsbotRobot.threading.Thread', InlineThread):
+        robot.api.get_robot_status.return_value = {'localized': False}
+        robot._watch_robot_map()
+        robot.api.get_current_map.assert_not_called()
+
+        robot.api.get_robot_status.return_value = {'localized': True}
+        robot._watch_robot_map()
+        assert robot.map_name == 'L9'
+
+        # No new edge and no periodic check due: no further lookups.
+        robot._watch_robot_map()
+        assert robot.api.get_current_map.call_count == 1
+
+
+def test_get_current_map_returns_robot_selected_map():
+    api = RobotAPI.__new__(RobotAPI)
+    api._get_robot_maps = MagicMock(return_value={
+        'currentMapId': 'l9',
+        'workSiteMaps': [
+            {'id': 'l8', 'name': 'office_new', 'level': 'L8'},
+            {'id': 'l9', 'name': 'office_L9', 'level': 'L9'},
+        ],
+    })
+
+    current = api.get_current_map('R3')
+
+    assert current['name'] == 'office_L9'
+    assert RobotAPI.map_level(current) == 'L9'

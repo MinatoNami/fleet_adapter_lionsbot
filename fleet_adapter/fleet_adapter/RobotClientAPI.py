@@ -794,7 +794,38 @@ class RobotAPI:
         if level is None:
             return None
         return str(level).strip()
-    
+
+    @classmethod
+    def map_level(cls, map_data: dict):
+        '''The normalized level of a workSiteMaps entry, or None.'''
+        return cls._normalize_map_level(cls._map_level_value(map_data))
+
+    def get_current_map(self, robot_encoding_id: str):
+        '''The map the robot itself has selected, as a workSiteMaps entry.
+
+        This is the robot's answer, not the adapter's: robot_current_map only
+        records what the adapter last asked for, so it goes stale the moment
+        someone relocalises the robot on the touchscreen onto another floor.
+        '''
+        data = self._get_robot_maps(robot_encoding_id)
+        if not isinstance(data, dict):
+            return None
+
+        current_map_id = data.get('currentMapId')
+        if current_map_id is None:
+            logger.error(
+                f'Robot [{robot_encoding_id}] map listing has no currentMapId')
+            return None
+
+        for m in data.get('workSiteMaps', []):
+            if m.get('id') == current_map_id:
+                return m
+
+        logger.error(
+            f'Robot [{robot_encoding_id}] current map [{current_map_id}] is '
+            'not in its workSiteMaps listing')
+        return None
+
     @staticmethod
     def robot_is_available(robot_status: dict | None) -> bool:
         if robot_status is None:
