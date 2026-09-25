@@ -8,6 +8,7 @@
   <license>Apache License 2.0</license>
 
   <exec_depend>rmf_fleet_adapter_python</exec_depend>
+  <exec_depend>rmf_lift_msgs</exec_depend>
   <exec_depend>rmf_charger_msgs</exec_depend>
   <exec_depend>rmf_visualization_building_systems</exec_depend>
   <exec_depend>rmf_visualization_fleet_states</exec_depend>

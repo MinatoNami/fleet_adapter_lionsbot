@@ -24,6 +24,7 @@ import time
 import traceback
 
 import numpy as np
+from fleet_adapter.LiftMonitor import LiftMonitor
 from fleet_adapter.LionsbotRobot import LionsbotRobot
 from fleet_adapter.utils.robot_config import rmf_robot_name
 import rclpy
@@ -227,6 +228,7 @@ def start_add_fleet_robots_thread(
         api,
         robots,
         robots_lock,
+        lift_monitor=None,
     ):
     # initialize_robot is retried until each robot is ready. Keep this state
     # outside it so a missing status does not defeat the log throttle.
@@ -242,6 +244,7 @@ def start_add_fleet_robots_thread(
         transforms,
         dock_paths,
         api,
+        lift_monitor=None,
     ):
         if not api.is_subscribed(robot_name):
             node.get_logger().info(f'Subscribing to robot: {robot_name}')
@@ -337,6 +340,7 @@ def start_add_fleet_robots_thread(
             configuration=configuration,
             dock_paths=dock_paths,
             api=api,
+            lift_monitor=lift_monitor,
         )
 
         localization_position = None
@@ -472,6 +476,7 @@ def start_add_fleet_robots_thread(
                     transforms=transforms,
                     dock_paths=dock_paths,
                     api=api,
+                    lift_monitor=lift_monitor,
                 )
                 if robot is None:
                     continue
@@ -828,6 +833,16 @@ def main(argv=sys.argv):
 
     robots = {}
     robots_lock = threading.Lock()
+
+    # Watches `lift_states` so a robot riding a cabin can be moved onto the
+    # level the cabin reached. RMF drives the lift; without this nothing tells
+    # the robot, and RMF replans into the cabin forever. `lift_floor_levels`
+    # maps a lift's floor names to RMF level names when they differ:
+    #   lift_floor_levels:
+    #     lift_1: {L8: L8, L9: L9}
+    lift_monitor = LiftMonitor(
+        node, config_yaml['rmf_fleet'].get('lift_floor_levels'))
+
     start_add_fleet_robots_thread(
         config_yaml,
         fleet_name,
@@ -840,6 +855,7 @@ def main(argv=sys.argv):
         api,
         robots,
         robots_lock,
+        lift_monitor,
     )
 
     reassign_task_interval = config_yaml['rmf_fleet'].get(

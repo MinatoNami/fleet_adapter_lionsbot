@@ -38,6 +38,7 @@ class LionsbotRobot:
         api: RobotAPI,
         robot_map_levels: dict[str, str] | None = None,
         rmf_name: str | None = None,
+        lift_monitor=None,
     ):
         # `name` is the LionsBot encoding ID used for every cloud API call.
         # `rmf_name` is what RMF is told, which must be a valid ROS topic
@@ -50,6 +51,7 @@ class LionsbotRobot:
         self.node = node
         self.graph = nav_graph
         self.transforms = transforms
+        self.lift_monitor = lift_monitor
         self.map_name = map_name
         self.robot_map_names = robot_map_names
         self.robot_map_levels = robot_map_levels or {}
@@ -257,12 +259,20 @@ class LionsbotRobot:
             f'robot [{self.name}]')
 
     def navigate(self, destination, execution):
+        in_lift = None
+        try:
+            in_lift = destination.inside_lift
+        except AttributeError:
+            pass
+        lift_note = f' inside lift [{in_lift.name}]' if in_lift else ''
+
         self.node.get_logger().info(
             f'RMF navigate(): '
             f'Navigating [{self.name}] to '
             f'point [{destination.name}] '
             f'graph_index={destination.graph_index}, '
-            f'position={destination.position}')
+            f'position={destination.position}, '
+            f'map=[{destination.map}]{lift_note}')
 
         dock_name = destination.dock
         if dock_name is not None:
@@ -494,8 +504,80 @@ class LionsbotRobot:
         deadline = time.monotonic() + self.max_timeout_sec
         return self._wait_for_robot_available(deadline, execution)
 
+    def _destination_lift(self, destination):
+        """The lift a destination sits inside, or None. EasyFullControl fills
+        this in from the nav graph; the adapter has simply never read it."""
+        try:
+            return destination.inside_lift
+        except AttributeError:
+            return None
+
+    def _sync_level_with_lift(self, destination, execution) -> bool:
+        """Move this robot onto the level its cabin has reached.
+
+        Returns True when the level changed, so the caller can finish the
+        current execution and let RMF replan from the new floor.
+
+        The map switch and hot-localize are exactly what _prepare_map already
+        does for a normal cross-map move; all that was missing was anything to
+        trigger it while the robot sits inside a lift.
+        """
+        lift = self._destination_lift(destination)
+        if lift is None or self.lift_monitor is None:
+            return False
+
+        try:
+            lift_name = lift.name
+        except AttributeError:
+            return False
+
+        level = self.lift_monitor.settled_level(lift_name)
+        if level is None or level == self.map_name:
+            return False
+
+        if level not in self.transforms:
+            self.node.get_logger().error(
+                f'Lift [{lift_name}] carrying [{self.name}] reached a floor '
+                f'that maps to RMF level [{level}], which has no map_transform. '
+                'Add it to the fleet config, or map the floor name with '
+                'lift_floor_levels.')
+            return False
+
+        self.node.get_logger().info(
+            f'Lift [{lift_name}] carrying [{self.name}] has arrived at RMF '
+            f'level [{level}] (was [{self.map_name}]); switching the robot to '
+            'that level')
+
+        if not self._prepare_map(level, execution):
+            self.node.get_logger().error(
+                f'Robot [{self.name}] could not be moved onto level [{level}] '
+                f'after riding lift [{lift_name}]. It is still reported on '
+                f'[{self.map_name}] and RMF will keep replanning into the '
+                'cabin until this succeeds.')
+            return False
+
+        return True
+
     def _prepare_map(self, target_map: str, execution) -> bool:
         if target_map == self.map_name:
+            return True
+
+        # Several RMF levels can share one robot map -- that is what
+        # `robot_maps` is for, and it is how a lift between two RMF levels is
+        # modelled when the robot holds a single SLAM map. Changing levels
+        # within one robot map is bookkeeping, not a map switch: re-selecting
+        # the map the robot already has is at best a wasted round trip to the
+        # cloud, and the API answers 500 to it often enough that the retry loop
+        # above would spin forever on a lift ride.
+        if (self._robot_map_name(target_map) ==
+                self._robot_map_name(self.map_name)
+                and self._robot_map_level(target_map) ==
+                self._robot_map_level(self.map_name)):
+            self.node.get_logger().info(
+                f'Robot [{self.name}] moved from RMF level [{self.map_name}] '
+                f'to [{target_map}] within robot map '
+                f'[{self._robot_map_name(target_map)}]; no map change needed')
+            self.map_name = target_map
             return True
 
         current_transform = self.transforms.get(self.map_name)
@@ -756,6 +838,15 @@ class LionsbotRobot:
                 if navigate_status == CommandResult.SUCCESS:
                     self.node.get_logger().info(
                         f'Robot [{self.name}] reached its destination')
+
+                    # Standing in a cabin that has since moved? Then RMF is
+                    # waiting for this robot to report itself on the new level
+                    # and will not command anything there until it does. Catch
+                    # up before finishing, or the two deadlock.
+                    if self._sync_level_with_lift(destination, execution):
+                        self._finish_execution(execution)
+                        return
+
                     dock_name = destination.dock
                     if dock_name is not None:
                         dock_name = str(dock_name)
