@@ -28,6 +28,7 @@ from typing import Dict
 
 from .utils.Coordinate import LionsbotCoord
 from .utils import constants
+from .utils.clean_outcome import judge_clean_end_status
 
 from .enums.enums import CommandResult
 from .enums.enums import RobotRuntimeStatusText
@@ -1183,8 +1184,15 @@ class RobotAPI:
             success_grace_seconds=success_grace_seconds,
             timeout_seconds=timeout_seconds)
 
-    def process_completed(self, robot_encoding_id: str) -> OperationStatus:
-        '''Report the current cleaning status for the robot.'''
+    def process_completed(
+            self,
+            robot_encoding_id: str,
+            min_coverage_percent: float = 0.0) -> OperationStatus:
+        '''Report the current cleaning status for the robot.
+
+        A clean counts as done only when the robot says it succeeded and
+        covered at least `min_coverage_percent` of the zone; see
+        utils/clean_outcome.py.'''
         self.refresh_expired_token()
 
         with self._lock:
@@ -1196,9 +1204,23 @@ class RobotAPI:
         if operation_end_status is not None and \
                 operation_end_status.get('operation_fb') == \
                 OperationEndStatus.CLEAN_END_STATUS:
-            if operation_end_status.get('content', {}).get('status') is False:
-                return OperationStatus(CommandResult.ERROR)
-            return OperationStatus(CommandResult.SUCCESS)
+            alert_codes = ()
+            if robot_status is not None:
+                alert_codes = robot_status.get('alertIds') or ()
+            verdict = judge_clean_end_status(
+                operation_end_status.get('content'),
+                min_coverage_percent,
+                alert_codes)
+            if verdict.cleaned:
+                return OperationStatus(CommandResult.SUCCESS)
+            logger.info(
+                'Clean by robot [%s] did not succeed: %s (end status %s)',
+                robot_encoding_id, verdict.reason,
+                RobotAPI._json_for_log(operation_end_status.get('content')))
+            return OperationStatus(
+                CommandResult.ERROR,
+                reason=verdict.reason,
+                retryable=verdict.retryable)
 
         eta_seconds = None
         if robot_status is not None and \

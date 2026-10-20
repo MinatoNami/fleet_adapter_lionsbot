@@ -82,6 +82,15 @@ class LionsbotRobot:
         self.max_timeout_sec = float(navigation_config.get(
             'max_timeout_sec', 300))
         self.docked_not_charging_grace_sec = 5
+        cleaning_config = (
+            self.config.get('robot_config', {}).get('cleaning')
+            or self.config.get('cleaning', {})
+        )
+        # Share of the zone, in percent, a clean must cover to count as done.
+        # The robot has been seen to report success at 0% after refusing a
+        # clean for an empty tank. 0 trusts the robot's own success flag.
+        self.clean_min_coverage_percent = float(
+            cleaning_config.get('min_coverage_percent', 50))
         localization_config = (
             self.config.get('robot_config', {}).get('localization')
             or self.config.get('localization', {})
@@ -142,6 +151,7 @@ class LionsbotRobot:
             wait_for_robot_terminal=self._wait_for_robot_terminal,
             timeout_grace_sec=self.timeout_grace_sec,
             max_timeout_sec=self.max_timeout_sec,
+            abort_task=self._abort_rmf_task,
         )
 
     def _robot_map_name(self, rmf_level: str) -> str:
@@ -548,9 +558,53 @@ class LionsbotRobot:
     def _finish_execution(self, execution):
         self.command_handle.finish(execution)
 
-    def _fail_execution(self, execution, message: str):
+    def _fail_execution(
+            self,
+            execution,
+            message: str,
+            abort_task: bool = False):
         self.node.get_logger().error(message)
-        self.command_handle.fail(execution, message)
+        self.command_handle.fail(execution, message, abort_task=abort_task)
+
+    def _fail_clean(self, execution, zone: str, reason: str):
+        """Fail a clean that did not happen, ending its RMF task as killed
+        with `reason` so the task is not reported as completed."""
+        self._fail_execution(
+            execution,
+            f'Robot [{self.name}] could not clean [{zone}]: {reason}',
+            abort_task=True)
+
+    def _abort_rmf_task(self, message: str, on_not_killed) -> bool:
+        """Kill the robot's current RMF task with `message` as its label.
+
+        This is the only way an action has to end its task as anything but
+        completed (see CommandHandle.fail). Returns False when there is no
+        task to kill, so the caller finishes the action itself.
+        """
+        handle = None
+        if self.update_handle is not None:
+            handle = self.update_handle.more()
+        if handle is None:
+            return False
+        task_id = handle.current_task_id()
+        if not task_id:
+            return False
+
+        logger = self.node.get_logger()
+
+        def on_kill(task_was_found: bool):
+            if task_was_found:
+                logger.info(
+                    f'Killed RMF task [{task_id}] of robot [{self.name}]: '
+                    f'{message}')
+                return
+            logger.warning(
+                f'RMF task [{task_id}] of robot [{self.name}] was not found '
+                'to kill; finishing the action instead')
+            on_not_killed()
+
+        handle.kill_task(task_id, [message], on_kill)
+        return True
 
     def _operation_result(self, execution, status) -> CommandResult:
         # Accept CommandResult temporarily for existing mock-based tests.
@@ -1334,19 +1388,16 @@ class LionsbotRobot:
             )
 
         if not self._ensure_undocked(execution):
-                if self._execution_is_active(execution):
-                    self._fail_execution(
-                        execution,
-                        f'Robot [{self.name}] was not ready to clean '
-                        f'zone: {zone} as it cannot be undocked')
-                return
-        
+            if self._execution_is_active(execution):
+                self._fail_clean(
+                    execution, zone, 'the robot could not be undocked')
+            return
+
         if not self._wait_until_ready(execution):
             if self._execution_is_active(execution):
-                self._fail_execution(
-                    execution,
-                    f'Robot [{self.name}] was not idle before cleaning '
-                    f'zone: {zone}')
+                self._fail_clean(
+                    execution, zone,
+                    'the robot did not become idle before the clean')
             return
 
         while self._execution_is_active(execution):
@@ -1357,25 +1408,24 @@ class LionsbotRobot:
 
         transform = self.transforms.get(command_map)
         if transform is None:
-            self._fail_execution(
-                execution,
-                f'Missing map transform for [{command_map}]')
+            self._fail_clean(
+                execution, zone,
+                f'the adapter has no map transform for [{command_map}]')
             return
 
         clean_start_pose_robot = self.api.position(self.name)
         if clean_start_pose_robot is None:
-            self._fail_execution(
-                execution,
-                f'Unable to capture cleaning start pose for robot '
-                f'[{self.name}]')
+            self._fail_clean(
+                execution, zone,
+                'the adapter could not read the robot\'s position')
             return
 
         clean_start_pose_rmf = transform.robot_to_rmf_meters(
             robot_coord=clean_start_pose_robot)
         if clean_start_pose_rmf.orientation_radians is None:
-            self._fail_execution(
-                execution,
-                f'Cleaning start pose for robot [{self.name}] has no heading')
+            self._fail_clean(
+                execution, zone,
+                'the robot\'s position has no heading')
             return
 
         return_pose_rmf = RmfCoord(
@@ -1405,10 +1455,9 @@ class LionsbotRobot:
                             self._robot_map_name(command_map),
                             self._robot_map_level(command_map)):
                         if remaining_retries <= 0:
-                            self._fail_execution(
-                                execution,
-                                f'Robot [{self.name}] failed to accept '
-                                f'cleaning [{zone}]; no retries left')
+                            self._fail_clean(
+                                execution, zone,
+                                'the robot did not accept the clean command')
                             return
                         remaining_retries -= 1
                         self.node.get_logger().info(
@@ -1423,8 +1472,10 @@ class LionsbotRobot:
                         execution, CommandState.CLEANING)
                     self.command_handle.start_operation_attempt(execution)
 
+                operation_status = self.api.process_completed(
+                    self.name, self.clean_min_coverage_percent)
                 clean_status = self._operation_result(
-                    execution, self.api.process_completed(self.name))
+                    execution, operation_status)
                 if clean_status == CommandResult.SUCCESS:
                     self.node.get_logger().info(
                         f'Robot [{self.name}] completed cleaning')
@@ -1438,20 +1489,26 @@ class LionsbotRobot:
                     CommandResult.ERROR,
                     CommandResult.TIMEOUT,
                 ):
-                    failure = (
-                        'timed out cleaning'
-                        if clean_status == CommandResult.TIMEOUT
-                        else 'failed to clean'
-                    )
+                    if clean_status == CommandResult.TIMEOUT:
+                        reason = 'the clean timed out'
+                        retryable = True
+                    else:
+                        reason = getattr(operation_status, 'reason', None) \
+                            or 'the robot reported the clean failed'
+                        retryable = getattr(
+                            operation_status, 'retryable', True)
+                    if not retryable:
+                        self._fail_clean(execution, zone, reason)
+                        return
                     if remaining_retries <= 0:
-                        self._fail_execution(
-                            execution,
-                            f'Robot [{self.name}] {failure} [{zone}]; '
-                            'no retries left')
+                        self._fail_clean(
+                            execution, zone,
+                            f'{reason} (no retries left)')
                         return
                     remaining_retries -= 1
                     self.node.get_logger().info(
-                        f'Robot [{self.name}] {failure} [{zone}]; retrying '
+                        f'Robot [{self.name}] did not clean [{zone}]: '
+                        f'{reason}; retrying '
                         f'({remaining_retries} retries left)')
                     break
 

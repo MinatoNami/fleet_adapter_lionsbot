@@ -22,8 +22,11 @@ class CommandHandle:
             stop_robot: Callable[[float], None],
             wait_for_robot_terminal: Callable[[], bool],
             timeout_grace_sec: float,
-            max_timeout_sec: float):
+            max_timeout_sec: float,
+            abort_task: Callable[[str, Callable[[], None]], bool] | None
+            = None):
         self._name = name
+        self._abort_task = abort_task
         self._logger = logger
         self._run_command = run_command
         self._stop_robot = stop_robot
@@ -151,7 +154,21 @@ class CommandHandle:
         execution.finished()
         return True
 
-    def fail(self, execution, message: str) -> bool:
+    def fail(
+            self,
+            execution,
+            message: str,
+            abort_task: bool = False) -> bool:
+        """End the command as failed.
+
+        Open RMF records `finished()` on an action as Completed whatever was
+        reported before it; `error()` only adds a log entry. With
+        `abort_task`, the RMF task is killed instead, with `message` as the
+        kill label, so it ends as "killed" and the reason reaches whoever is
+        watching the task. RMF finishes the action itself on a kill, so
+        `finished()` is called only if the kill cannot be issued or RMF no
+        longer has the task.
+        """
         with self._command_state_lock:
             active = self._active_command
             if active is None or active.execution is not execution:
@@ -163,6 +180,14 @@ class CommandHandle:
 
         if hasattr(execution, 'error'):
             execution.error(message)
+        if abort_task and self._abort_task is not None:
+            try:
+                if self._abort_task(message, execution.finished):
+                    return True
+            except Exception as error:
+                self._logger.error(
+                    f'Unable to abort the RMF task of robot [{self._name}]: '
+                    f'{error!r}')
         execution.finished()
         return True
 

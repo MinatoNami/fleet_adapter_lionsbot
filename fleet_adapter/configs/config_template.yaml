@@ -101,6 +101,16 @@ robots:
         timeout_grace_sec: 60
         max_timeout_sec: 120
         xy_goal_tolerance: 20
+      # When a clean counts as done. The robot has been seen to report a
+      # successful clean that covered 0% of the zone after refusing to clean
+      # for an empty tank, so its success flag alone is not trusted. A clean
+      # that fails this check, or that the robot ends with a code a person
+      # must fix (empty tank, handlebar up, not localised...), kills the RMF
+      # task with the reason as its label instead of completing it.
+      cleaning:
+        # Share of the zone, in percent, the robot must report covering.
+        # 0 trusts the robot's success flag alone.
+        min_coverage_percent: 50
       # Hot-localize after a lift ride switches the robot's map.
       #
       # The heading used there is derived, not measured: the robot's live pose

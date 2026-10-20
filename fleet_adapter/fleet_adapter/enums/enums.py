@@ -135,6 +135,10 @@ class CommandResult(Enum):
 class OperationStatus:
     result: CommandResult
     eta_seconds: float | None = None
+    # For an ERROR: why, in words an operator can act on, and whether sending
+    # the same command again might succeed.
+    reason: str | None = None
+    retryable: bool = True
 
 @dataclass
 class LocalizeResult:

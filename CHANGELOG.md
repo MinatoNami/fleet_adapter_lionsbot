@@ -19,6 +19,15 @@
 
 ### Bug Fixes
 
+- Report a clean that did not happen as a failed task instead of a completed
+  one. A clean now needs the robot's success flag and at least
+  `robot_config.cleaning.min_coverage_percent` (default 50) of the zone
+  covered. A robot response code that a person must deal with (clean-water
+  tank empty, dirty-water tank full, handlebar up, not localised, and
+  similar) fails the clean at once instead of retrying. The RMF task is
+  killed with a plain reason as its label, for example "Robot [R3-...] could
+  not clean [zone_a]: Clean-water tank is empty (code 2106)". Before this,
+  `error()` followed by `finished()` was recorded as completed.
 - Follow the map the robot is actually on. A robot relocalised by hand on
   another floor is moved to the matching RMF level within seconds, and its
   current command is abandoned so RMF replans. At startup, a localised robot
