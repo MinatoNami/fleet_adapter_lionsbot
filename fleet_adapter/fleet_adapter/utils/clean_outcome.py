@@ -4,10 +4,12 @@ The robot ends every clean with a `clean_end_status` message such as
 
     {"status": false, "percentage": 24, "response_codes": [2106], ...}
 
-`status` alone is not enough. A robot that refused to clean because its
-clean-water tank was empty has been seen to answer the next attempt with
-`{"status": true, "percentage": 0, "response_codes": []}`. So a clean also has
-to cover a minimum share of the zone to count.
+A robot that refused to clean because its clean-water tank was empty has been
+seen to answer the next attempt with
+`{"status": true, "percentage": 0, "response_codes": []}`. So the reported
+coverage is always passed on, and whoever dispatched the clean judges it. A
+fleet can also set a minimum share here, below which a "successful" clean
+counts as failed.
 
 Response codes come from LionsBot's error code table
 (https://developer.lionsbot.cloud/api/docs/errorcode). The full code there

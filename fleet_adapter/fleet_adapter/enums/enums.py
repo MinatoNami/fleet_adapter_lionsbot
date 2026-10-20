@@ -139,6 +139,8 @@ class OperationStatus:
     # the same command again might succeed.
     reason: str | None = None
     retryable: bool = True
+    # For a clean: the share of the zone the robot reported covering.
+    percentage: float | None = None
 
 @dataclass
 class LocalizeResult:

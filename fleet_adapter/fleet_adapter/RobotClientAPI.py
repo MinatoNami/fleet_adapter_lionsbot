@@ -1190,9 +1190,10 @@ class RobotAPI:
             min_coverage_percent: float = 0.0) -> OperationStatus:
         '''Report the current cleaning status for the robot.
 
-        A clean counts as done only when the robot says it succeeded and
-        covered at least `min_coverage_percent` of the zone; see
-        utils/clean_outcome.py.'''
+        A clean counts as done when the robot says it succeeded and, if
+        `min_coverage_percent` is above 0, covered at least that share of the
+        zone; see utils/clean_outcome.py. The reported coverage is returned
+        either way.'''
         self.refresh_expired_token()
 
         with self._lock:
@@ -1212,7 +1213,8 @@ class RobotAPI:
                 min_coverage_percent,
                 alert_codes)
             if verdict.cleaned:
-                return OperationStatus(CommandResult.SUCCESS)
+                return OperationStatus(
+                    CommandResult.SUCCESS, percentage=verdict.percentage)
             logger.info(
                 'Clean by robot [%s] did not succeed: %s (end status %s)',
                 robot_encoding_id, verdict.reason,
@@ -1220,7 +1222,8 @@ class RobotAPI:
             return OperationStatus(
                 CommandResult.ERROR,
                 reason=verdict.reason,
-                retryable=verdict.retryable)
+                retryable=verdict.retryable,
+                percentage=verdict.percentage)
 
         eta_seconds = None
         if robot_status is not None and \

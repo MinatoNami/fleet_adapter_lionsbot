@@ -1,10 +1,12 @@
-"""A clean that did not happen must end its RMF task as failed, with why.
+"""A clean that did not happen must end its RMF task as failed, with why, and
+every clean must put the coverage the robot reported on the task log.
 
 The end statuses below are the ones robot R3-2200888-SCR sent on 2026-10-20
 after refusing to clean with an empty clean-water tank. The adapter used to
 retry until the third one and then report the clean completed.
 """
 
+import re
 import threading
 from unittest.mock import MagicMock
 
@@ -36,6 +38,8 @@ SUCCESS_AT_ZERO = {
 REAL_SUCCESS = {
     'status': True, 'percentage': 92, 'response_codes': [],
 }
+# What Fabric matches on the clean's log lines; the last match wins.
+FABRIC_COVERAGE = re.compile(r'coverage=(\d+(?:\.\d+)?)%')
 
 
 # -- judging an end status ---------------------------------------------------
@@ -146,6 +150,16 @@ def test_process_completed_accepts_real_success():
     status = make_api(REAL_SUCCESS).process_completed('robot', 50)
 
     assert status.result == CommandResult.SUCCESS
+    assert status.percentage == 92
+
+
+def test_process_completed_leaves_low_coverage_to_the_dispatcher():
+    # With no floor configured, a success is a success at any coverage; the
+    # coverage travels with it for the task log.
+    status = make_api(SUCCESS_AT_ZERO).process_completed('robot')
+
+    assert status.result == CommandResult.SUCCESS
+    assert status.percentage == 0
 
 
 # -- the clean worker --------------------------------------------------------
@@ -158,9 +172,18 @@ def make_clean_robot(max_retries=4):
     return robot
 
 
-def error(reason, retryable):
+def error(reason, retryable, percentage=None):
     return OperationStatus(
-        CommandResult.ERROR, reason=reason, retryable=retryable)
+        CommandResult.ERROR, reason=reason, retryable=retryable,
+        percentage=percentage)
+
+
+def logged_coverage(execution):
+    matches = [
+        FABRIC_COVERAGE.search(call.args[0])
+        for call in execution.underway.call_args_list]
+    matches = [match for match in matches if match]
+    return float(matches[-1].group(1)) if matches else None
 
 
 def test_clean_worker_fails_task_at_once_on_empty_tank():
@@ -172,7 +195,7 @@ def test_clean_worker_fails_task_at_once_on_empty_tank():
     robot._clean_worker('zone_a', 'test', execution)
 
     robot.api.send_cleaning_command.assert_called_once()
-    robot.api.process_completed.assert_called_once_with('test_robot', 50.0)
+    robot.api.process_completed.assert_called_once_with('test_robot', 0.0)
     robot._return_to_clean_start_waypoint.assert_not_called()
     robot._fail_execution.assert_called_once_with(
         execution,
@@ -197,6 +220,53 @@ def test_clean_worker_never_completes_the_recorded_sequence():
     assert robot._fail_execution.call_args.kwargs == {'abort_task': True}
     assert 'Clean-water tank is empty (code 2106)' in \
         robot._fail_execution.call_args.args[1]
+
+
+def test_clean_worker_logs_coverage_and_completes_a_partial_clean():
+    robot = make_clean_robot()
+    execution = MagicMock()
+    robot.api.process_completed.return_value = OperationStatus(
+        CommandResult.SUCCESS, percentage=12.5)
+
+    robot._clean_worker('zone_a', 'test', execution)
+
+    execution.underway.assert_called_once_with(
+        'Clean finished: coverage=12.5% of [zone_a]')
+    assert logged_coverage(execution) == 12.5
+    robot._return_to_clean_start_waypoint.assert_called_once()
+    robot._fail_execution.assert_not_called()
+
+
+def test_clean_worker_kill_reason_carries_coverage():
+    robot = make_clean_robot()
+    execution = MagicMock()
+    robot.api.process_completed.return_value = error(
+        'Clean-water tank is empty (code 2106)', False, percentage=24)
+
+    robot._clean_worker('zone_a', 'test', execution)
+
+    execution.underway.assert_called_once_with(
+        'Clean attempt ended: coverage=24% of [zone_a]')
+    robot._fail_execution.assert_called_once_with(
+        execution,
+        'Robot [test_robot] could not clean [zone_a]: '
+        'Clean-water tank is empty (code 2106), coverage=24%',
+        abort_task=True)
+
+
+def test_last_logged_coverage_is_the_attempt_that_finished():
+    robot = make_clean_robot(max_retries=1)
+    execution = MagicMock()
+    robot.api.process_completed.side_effect = [
+        error('the robot reported the clean failed after covering 30% of '
+              'the zone without a reason', True, percentage=30),
+        OperationStatus(CommandResult.SUCCESS, percentage=88),
+    ]
+
+    robot._clean_worker('zone_a', 'test', execution)
+
+    assert logged_coverage(execution) == 88
+    robot._return_to_clean_start_waypoint.assert_called_once()
 
 
 def test_clean_worker_retries_a_retryable_failure_then_returns():

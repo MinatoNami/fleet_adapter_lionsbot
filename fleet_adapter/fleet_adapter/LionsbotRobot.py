@@ -86,11 +86,12 @@ class LionsbotRobot:
             self.config.get('robot_config', {}).get('cleaning')
             or self.config.get('cleaning', {})
         )
-        # Share of the zone, in percent, a clean must cover to count as done.
-        # The robot has been seen to report success at 0% after refusing a
-        # clean for an empty tank. 0 trusts the robot's own success flag.
+        # Optional floor, in percent, below which a clean the robot calls a
+        # success is failed here instead. 0 (the default) trusts the robot's
+        # success flag: the coverage it reports goes into the task log as
+        # `coverage=<n>%` and whoever dispatched the clean judges it.
         self.clean_min_coverage_percent = float(
-            cleaning_config.get('min_coverage_percent', 50))
+            cleaning_config.get('min_coverage_percent', 0))
         localization_config = (
             self.config.get('robot_config', {}).get('localization')
             or self.config.get('localization', {})
@@ -573,6 +574,28 @@ class LionsbotRobot:
             execution,
             f'Robot [{self.name}] could not clean [{zone}]: {reason}',
             abort_task=True)
+
+    @staticmethod
+    def _coverage_token(percentage: float) -> str:
+        # Fabric reads `coverage=(\d+(?:\.\d+)?)%` from the clean's log.
+        return f'coverage={percentage:g}%'
+
+    def _log_clean_coverage(
+            self,
+            execution,
+            zone: str,
+            percentage: float | None,
+            finished: bool):
+        """Put the coverage the robot reported on the RMF task log.
+
+        Open RMF has no field for it, so it goes in an info line on the clean
+        action. When there is more than one line, the last one counts.
+        """
+        if percentage is None or not hasattr(execution, 'underway'):
+            return
+        outcome = 'Clean finished' if finished else 'Clean attempt ended'
+        execution.underway(
+            f'{outcome}: {self._coverage_token(percentage)} of [{zone}]')
 
     def _abort_rmf_task(self, message: str, on_not_killed) -> bool:
         """Kill the robot's current RMF task with `message` as its label.
@@ -1476,9 +1499,19 @@ class LionsbotRobot:
                     self.name, self.clean_min_coverage_percent)
                 clean_status = self._operation_result(
                     execution, operation_status)
+                percentage = getattr(operation_status, 'percentage', None)
+                if clean_status in (
+                    CommandResult.SUCCESS,
+                    CommandResult.ERROR,
+                ):
+                    self._log_clean_coverage(
+                        execution, zone, percentage,
+                        finished=clean_status == CommandResult.SUCCESS)
                 if clean_status == CommandResult.SUCCESS:
                     self.node.get_logger().info(
-                        f'Robot [{self.name}] completed cleaning')
+                        f'Robot [{self.name}] completed cleaning'
+                        + ('' if percentage is None else
+                           f' ({self._coverage_token(percentage)})'))
                     self._return_to_clean_start_waypoint(
                         command_map,
                         return_pose_rmf,
@@ -1497,6 +1530,10 @@ class LionsbotRobot:
                             or 'the robot reported the clean failed'
                         retryable = getattr(
                             operation_status, 'retryable', True)
+                        if percentage is not None:
+                            reason = (
+                                f'{reason}, '
+                                f'{self._coverage_token(percentage)}')
                     if not retryable:
                         self._fail_clean(execution, zone, reason)
                         return
