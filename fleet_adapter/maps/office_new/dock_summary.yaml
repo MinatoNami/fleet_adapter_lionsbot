@@ -5,7 +5,7 @@ r3:
   cleaning_L8:
     finish_waypoint: cleaning_L8
     level_name: L8
-    robot_zone_name: cleaning_L8
+    robot_zone_name: cZone_442
     path:
     - - 28.3872498
       - -13.361764099999998
@@ -13,7 +13,7 @@ r3:
   cleaning_L9:
     finish_waypoint: cleaning_L9
     level_name: L9
-    robot_zone_name: cleaning_L9
+    robot_zone_name: cZone_574
     path:
     - - 26.619545599999995
       - -15.9613291

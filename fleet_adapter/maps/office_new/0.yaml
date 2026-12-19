@@ -56,7 +56,7 @@ levels:
       - -13.361764099999998
       - name: cleaning_L8
         is_cleaning_zone: true
-        robot_zone_name: cleaning_L8
+        robot_zone_name: cZone_442
   L9:
     lanes:
     - - 0
@@ -85,4 +85,4 @@ levels:
       - -15.9613291
       - name: cleaning_L9
         is_cleaning_zone: true
-        robot_zone_name: cleaning_L9
+        robot_zone_name: cZone_574
